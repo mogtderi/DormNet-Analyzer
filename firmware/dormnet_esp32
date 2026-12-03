@@ -1,1 +1,287 @@
+#include <WiFi.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <RF24.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
+#define SCREEN_WIDTH   128
+#define SCREEN_HEIGHT  64
+#define OLED_RESET     -1
+#define I2C_SDA        21
+#define I2C_SCL        22
+
+#define NRF_CE_PIN     4
+#define NRF_CSN_PIN    5
+#define BOOT_BTN_PIN   0
+
+#define NUM_CHANNELS   126
+#define SWEEP_SAMPLES  40
+
+enum DeviceMode { MODE_WIFI = 0, MODE_RF = 1 };
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+RF24 radio(NRF_CE_PIN, NRF_CSN_PIN);
+
+DeviceMode currentMode = MODE_WIFI;
+bool nrfAvailable = false;
+unsigned long wifiScanId = 0;
+unsigned long rfFrameId = 0;
+uint8_t channelHits[NUM_CHANNELS];
+
+volatile bool btnPressedFlag = false;
+unsigned long lastModeSwitchMs = 0;
+
+void IRAM_ATTR onBootButtonISR() {
+  btnPressedFlag = true;
+}
+
+uint8_t detectOLEDAddress() {
+  uint8_t candidates[2] = {0x3C, 0x3D};
+  for (int i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidates[i]);
+    if (Wire.endTransmission() == 0) return candidates[i];
+  }
+  return 0;
+}
+
+const char* getEncryptionName(wifi_auth_mode_t encType) {
+  switch (encType) {
+    case WIFI_AUTH_OPEN:            return "OPEN";
+    case WIFI_AUTH_WEP:             return "WEP";
+    case WIFI_AUTH_WPA_PSK:         return "WPA";
+    case WIFI_AUTH_WPA2_PSK:        return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA/WPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-ENT";
+    case WIFI_AUTH_WPA3_PSK:        return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2/WPA3";
+    default:                        return "OTHER";
+  }
+}
+
+void showSplash(const char* l1, const char* l2, const char* l3 = "") {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
+  display.setCursor(0, 10); display.println(l1);
+  display.setCursor(0, 26); display.println(l2);
+  display.setCursor(0, 42); display.println(l3);
+  display.display();
+}
+
+void enterMode(DeviceMode newMode) {
+  if (newMode == MODE_RF && !nrfAvailable) {
+    Serial.println("INFO,NRF24L01 not available; staying in WIFI mode");
+    return;
+  }
+
+  currentMode = newMode;
+  if (currentMode == MODE_WIFI) {
+    if (nrfAvailable) {
+      radio.stopListening();
+      radio.powerDown();
+    }
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true, true);
+    delay(150);
+    Serial.println("MODE,WIFI");
+    showSplash("Mode: Wi-Fi Scan", "2.4GHz Networks", "Press BOOT -> RF");
+  } else {
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    delay(100);
+    radio.powerUp();
+    radio.setAutoAck(false);
+    radio.setDataRate(RF24_1MBPS);
+    radio.setPALevel(RF24_PA_MIN);
+    radio.stopListening();
+    Serial.println("MODE,RF");
+    showSplash("Mode: RF Spectrum", "2400 - 2525 MHz", "Press BOOT -> WiFi");
+  }
+  delay(400);
+}
+
+void checkModeSwitch() {
+  if (btnPressedFlag) {
+    btnPressedFlag = false;
+    if (millis() - lastModeSwitchMs > 400) {
+      lastModeSwitchMs = millis();
+      enterMode((currentMode == MODE_WIFI) ? MODE_RF : MODE_WIFI);
+    }
+  }
+
+  while (Serial.available() > 0) {
+    char cmd = Serial.read();
+    if (cmd == 'w' || cmd == 'W') {
+      enterMode(MODE_WIFI);
+    } else if (cmd == 'r' || cmd == 'R') {
+      enterMode(MODE_RF);
+    }
+  }
+}
+
+void runWifiMode() {
+  wifiScanId++;
+  int n = WiFi.scanNetworks(false, true, false, 200);
+  unsigned long ts = millis();
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
+
+  display.setCursor(0, 0);
+  display.printf("[WIFI] #%-3lu N:%d", wifiScanId, (n > 0 ? n : 0));
+  display.drawFastHLine(0, 11, SCREEN_WIDTH, SSD1306_WHITE);
+
+  if (n <= 0) {
+    display.setCursor(0, 28);
+    display.println("No 2.4GHz networks");
+    Serial.printf("WIFI,%lu,%lu,0,0,NONE,00:00:00:00:00:00,NONE\n", ts, wifiScanId);
+  } else {
+    int maxShow = (n < 4) ? n : 4;
+    for (int i = 0; i < maxShow; i++) {
+      String ssid = WiFi.SSID(i);
+      if (ssid.length() == 0) ssid = "<HIDDEN>";
+      if (ssid.length() > 9) ssid = ssid.substring(0, 9);
+      display.setCursor(0, 16 + (i * 12));
+      display.printf("%-9s C%02d %4ddB", ssid.c_str(), WiFi.channel(i), WiFi.RSSI(i));
+    }
+
+    for (int i = 0; i < n; i++) {
+      String ssid = WiFi.SSID(i);
+      if (ssid.length() == 0) ssid = "<HIDDEN>";
+      ssid.replace(",", "_");
+      Serial.printf("WIFI,%lu,%lu,%d,%d,%s,%s,%s\n",
+                    ts,
+                    wifiScanId,
+                    WiFi.RSSI(i),
+                    WiFi.channel(i),
+                    getEncryptionName(WiFi.encryptionType(i)),
+                    WiFi.BSSIDstr(i).c_str(),
+                    ssid.c_str());
+    }
+  }
+  display.display();
+  WiFi.scanDelete();
+
+  unsigned long waitStart = millis();
+  while (millis() - waitStart < 1500) {
+    checkModeSwitch();
+    if (currentMode != MODE_WIFI) return;
+    delay(20);
+  }
+}
+
+void runRfMode() {
+  rfFrameId++;
+  memset(channelHits, 0, sizeof(channelHits));
+
+  for (int s = 0; s < SWEEP_SAMPLES; s++) {
+    for (int ch = 0; ch < NUM_CHANNELS; ch++) {
+      radio.setChannel(ch);
+      radio.startListening();
+      delayMicroseconds(170);
+      if (radio.testCarrier()) {
+        if (channelHits[ch] < 255) channelHits[ch]++;
+      }
+      radio.stopListening();
+    }
+    if (btnPressedFlag) return;
+  }
+
+  unsigned long ts = millis();
+
+  int peakCh = 0;
+  uint8_t peakVal = 0;
+  for (int ch = 0; ch < NUM_CHANNELS; ch++) {
+    if (channelHits[ch] > peakVal) {
+      peakVal = channelHits[ch];
+      peakCh = ch;
+    }
+  }
+  int peakPct = (peakVal * 100) / SWEEP_SAMPLES;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.printf("[RF] Pk:%dM %2d%%", 2400 + peakCh, peakPct);
+  display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
+
+  const int baseY = 52;
+  const int maxBarH = 40;
+  for (int ch = 0; ch < NUM_CHANNELS; ch++) {
+    int h = (channelHits[ch] * maxBarH) / SWEEP_SAMPLES;
+    if (h > maxBarH) h = maxBarH;
+    if (h > 0) {
+      display.drawFastVLine(ch + 1, baseY - h, h, SSD1306_WHITE);
+    }
+  }
+
+  display.drawFastHLine(0, baseY + 1, SCREEN_WIDTH, SSD1306_WHITE);
+  display.setCursor(6, 56);   display.print("C1");
+  display.setCursor(32, 56);  display.print("C6");
+  display.setCursor(55, 56);  display.print("C11");
+  display.setCursor(96, 56);  display.print("2.5G");
+  display.display();
+
+  int wifiChPct[13];
+  for (int w = 0; w < 13; w++) {
+    int center = 12 + (w * 5);
+    int maxHit = 0;
+    for (int offset = -2; offset <= 2; offset++) {
+      int idx = center + offset;
+      if (idx >= 0 && idx < NUM_CHANNELS && channelHits[idx] > maxHit) {
+        maxHit = channelHits[idx];
+      }
+    }
+    wifiChPct[w] = (maxHit * 100) / SWEEP_SAMPLES;
+  }
+
+  Serial.printf("RF,%lu,%lu,%d,%d", ts, rfFrameId, 2400 + peakCh, peakPct);
+  for (int w = 0; w < 13; w++) {
+    Serial.printf(",%d", wifiChPct[w]);
+  }
+  Serial.println();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(800);
+
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(BOOT_BTN_PIN), onBootButtonISR, FALLING);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  uint8_t oledAddr = detectOLEDAddress();
+  if (oledAddr == 0 || !display.begin(SSD1306_SWITCHCAPVCC, oledAddr)) {
+    Serial.println("ERROR,OLED_INIT_FAILED");
+    while (true) delay(1000);
+  }
+
+  showSplash("Dorm Net Analyzer", "v2.0 (WiFi + RF)", "Initializing...");
+
+  SPI.begin(18, 19, 23, NRF_CSN_PIN);
+  if (radio.begin() && radio.isChipConnected()) {
+    nrfAvailable = true;
+    radio.powerDown();
+  }
+
+  Serial.println("READY,ESP32_NET_ANALYZER_V2");
+  Serial.println("HEADER_WIFI,uptime_ms,scan_id,rssi,channel,security,bssid,ssid");
+  Serial.println("HEADER_RF,uptime_ms,frame_id,peak_mhz,peak_pct,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13");
+
+  enterMode(MODE_WIFI);
+}
+
+void loop() {
+  checkModeSwitch();
+  if (currentMode == MODE_WIFI) {
+    runWifiMode();
+  } else {
+    runRfMode();
+  }
+}
