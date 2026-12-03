@@ -1,16 +1,8 @@
-# Python
 __pycache__/
 *.py[cod]
-*.egg-info/
 .venv/
 venv/
-
-# Raw field data & generated reports (keep sample_reports/ for README)
 data/*.csv
 reports/
-
-# IDE & OS
 .vscode/
-.idea/
-.DS_Store
 Thumbs.db
